@@ -6,7 +6,13 @@ Initially developed as a converter to be able to use VDR EPG as XMLTV source and
 
 - **Online VDR EPG to XMLTV conversion** On the fly conversion of epg.data to XMLTV structure perfectly usable in e.g. Jellyfin's Live-TV EPG provider
 - **Playlist creation from VDR channels** Providing a m3u file to use in e.g. Jellyfin's Live-TV m3u tuner or directly with e.g. VLC.
-- **Reverse proxy for streamdev-server streams** Providing a reverse proxy functionality to hide your VDR instance behind.
+- **Reverse proxy for streamdev-server streams** Providing a reverse proxy functionality and optional re-encoding parameters in request URL including choice of 
+
+   - video encoder
+   - video bitrate
+   - video size
+   - audio encoder
+   - audio bitrate
 
 ## Quickstart Deployment
 
@@ -82,18 +88,42 @@ sudo ./install.sh --uninstall
 | :--- | :--- |
 | vbitrate | Video bitrate. Default source video |
 | vsize | Video size. Default source video |
-| vcodec | Video codec. Default hevc_qsv |
+| vcodec | Video codec. Default source video |
 | abitrate | Audio bitrate. Default source audio |
-| acodec | Audio codec. Defaul source audio |
+| acodec | Audio codec. Default source audio |
 
 #### Video Codecs
 
-| Hardware / Hersteller | Schnittstelle | H.264 Codec | H.265 (HEVC) Codec | AV1 Codec |
-| :--- | :--- | :--- | :--- | :--- |
-| Intel (CPU / Arc) | QSV | h264_qsv | hevc_qsv | av1_qsv |
-| NVIDIA (alle OS) | NVENC | h264_nvenc | hevc_nvenc | av1_nvenc |
-| AMD (Windows) | AMF | h264_amf | hevc_amf | av1_amf |
-| AMD (Linux) | VA-API | h264_vaapi | hevc_vaapi | av1_vaapi |
+All video codes supported by installed ffmpeg can be used without any guarantee that they will work on your hardware. If no vcodec is given, default stream codec will be used.
+
+#### Video Bitrates
+
+if no vbitrate is given, default stream bitrate will be used.
+
+### Video size
+
+Follwing presets can be used to control video stream size. If no vsize is given, original stream resolution will be used.
+
+| Preset | Resolution |
+| :--- | :--- |
+| 8k | 7680x4320 |
+| 4k | 3840x2160 |
+| 2k | 2560x1440 |
+| 1080p | 1920x1080 |
+| 720p | 1280x720 |
+| 576p | 720x576 |
+| 480p | 854x480 |
+| 360p | 640x360 |
+| 240p | 426x240 |
+| 144p | 256x144 |
+
+#### Audio codecs
+
+All audio codes supported by installed ffmpeg can be used without any guarantee that they will work on your hardware. If no acodec is given, default stream codec will be used.
+
+#### Audio Bitrates
+
+If no abitrate is given, default stream bitrate will be used.
 
 ### Section [AUTHENTICATION]
 
@@ -102,3 +132,10 @@ sudo ./install.sh --uninstall
 | enabled | Enable/disable authentication. Default "False" |
 | username | Username |
 | password | Password |
+
+### Section [LOGGING]
+
+| Parameter | Value |
+| :--- | :--- |
+| level | Loglevel: WARNING, INFO, DEBUG, TRACE |
+| logfile | file to write log messages. Default "/var/log/vdr-proxy.log". To disable remove logfile from config or set to "None" |

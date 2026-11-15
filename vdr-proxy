@@ -25,7 +25,9 @@
 import argparse
 import base64
 import configparser
+import hashlib
 import html
+import json
 import os
 import re
 import socket
@@ -52,7 +54,7 @@ def load_config(config_path):
             try:
                 os.makedirs(config_dir, exist_ok=True)
             except Exception as e:
-                print(f"[!] Error creating directory {config_dir}: {e}", file=sys.stderr)
+                log_msg("ERROR", f"Error creating directory {config_dir}: {e}")
                 sys.exit(1)
         config["VDR"] = {
             "protocol": "http",
@@ -78,9 +80,9 @@ def load_config(config_path):
         try:
             with open(config_path, "w", encoding="utf-8") as f:
                 config.write(f)
-            print(f"[*] Default configuration created at '{config_path}'. Please verify the values!")
+            log_msg("INFO", f"[*] Default configuration created at '{config_path}'. Please verify the values!")
         except Exception as e:
-            print(f"[!] Error writing config file to {config_path}: {e}", file=sys.stderr)
+            log_msg("ERROR", f"[!] Error writing config file to {config_path}: {e}")
             sys.exit(1)
     else:
         config.read(config_path, encoding="utf-8")
@@ -126,17 +128,95 @@ PROXY_STREAM = config.getboolean("PROXY", "streamproxy", fallback=True)
 SSL_CERT_FILE = config.get("PROXY", "ssl_cert_file", fallback="")
 SSL_KEY_FILE = config.get("PROXY", "ssl_key_file", fallback="")
 
-DEFAULT_VBITRATE = config.get("TRANSCODE", "vbitrate", fallback="Original")
-DEFAULT_ABITRATE = config.get("TRANSCODE", "abitrate", fallback="Original")
+DEFAULT_VBITRATE = config.get("TRANSCODE", "vbitrate", fallback="3M")
+DEFAULT_ABITRATE = config.get("TRANSCODE", "abitrate", fallback="128k")
 DEFAULT_VSIZE = config.get("TRANSCODE", "vsize", fallback="Original")
-DEFAULT_VCODEC = config.get("TRANSCODE", "vcodec", fallback="hevc_qsv")
-DEFAULT_ACODEC = config.get("TRANSCODE", "acodec", fallback="ORIGINAL")
+DEFAULT_VCODEC = config.get("TRANSCODE", "vcodec", fallback="h264")
+DEFAULT_ACODEC = config.get("TRANSCODE", "acodec", fallback="aac")
 
 # --- BASIC AUTHENTICATION KONFIGURATION ---
 ENABLE_AUTH = config.getboolean("AUTHENTICATION", "enabled", fallback=False)
-AUTH_USERNAME = config.get("AUTHENTICATION", "username", fallback="")
-AUTH_PASSWORD = config.get("AUTHENTICATION", "password", fallback="")
+USER_FILE = config.get("AUTHENTICATION", "user_file", fallback="/etc/vdr-proxy/users.json")
 # -------------------------------------------
+
+GLOBAL_LOG_LEVEL = config.get("LOGGING", "level", fallback="INFO").strip().upper()
+LOG_FILE_PATH = config.get("LOGGING", "logfile", fallback="None").strip()
+
+# Map common shortcuts
+presets = {
+    '8k': '7680:4320',
+    '4k': '3840:2160',
+    '2k': '2560:1440',
+    '1080p': '1920:1080',
+    '720p': '1280:720',
+    '480p': '854:480',
+    '576p': '720:576',
+    '360p': '640:360',
+    '240p': '426:240',
+    '144p': '256:144'
+}
+
+# Lock for thread-safe logging to prevent interleaved messages
+log_lock = threading.Lock()
+
+def log_msg(level, message):
+    """Central logging function with timestamp, thread name, log level filter, and file redirection."""
+    levels = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+    
+    current_threshold = levels.get(GLOBAL_LOG_LEVEL.upper(), 20)
+    msg_level_val = levels.get(level.upper(), 20)
+    
+    if msg_level_val >= current_threshold:
+        timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+        thread_name = threading.current_thread().name
+        formatted_msg = f"[{timestamp}] [{thread_name}] [{level.upper()}] {message}"
+        
+        # Enable thread-safe writing to console and file
+        with log_lock:
+            # Write to console
+            print(formatted_msg)
+            sys.stdout.flush()
+            
+            # If logfile is specified, also write to file
+            if LOG_FILE_PATH != "None":
+                try:
+                    with open(LOG_FILE_PATH, 'a', encoding='utf-8') as f:
+                        f.write(formatted_msg + '\n')
+                except Exception as e:
+                    print(f"[{timestamp}] [{thread_name}] [ERROR] Konnte nicht in Log-Datei schreiben: {e}")
+
+# Global Arrays for ffmpeg supported codecs
+vcodecs = []
+acodecs = []
+
+def load_supported_codecs():
+    """Calls FFmpeg to determine available video and audio encoders and populates vcodecs/acodecs."""
+    global vcodecs, acodecs
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True
+        )
+        
+        for line in result.stdout.splitlines():
+            # Line starts with 'V' for video, 'A' for audio, 'S' for subtitle
+            match = re.match(r'^\s*([V|A|S]).{5}\s+(\S+)', line)
+            if match:
+                codec_type = match.group(1)
+                codec_name = match.group(2)
+                if codec_type == 'V':
+                    if codec_name not in vcodecs:
+                        vcodecs.append(codec_name)
+                elif codec_type == 'A':
+                    if codec_name not in acodecs:
+                        acodecs.append(codec_name)
+                        
+        log_msg("INFO", f"Load FFmpeg Encoder: {len(vcodecs)} Video-Encoder, {len(acodecs)} Audio-Encoder found.")
+    except Exception as e:
+        log_msg("WARNING", f"Could not automatically determine FFmpeg encoders: {e}")
 
 def sanitize_id(vdr_id):
     clean = re.sub(r'[^a-zA-Z0-9]', '_', vdr_id)
@@ -347,6 +427,81 @@ def parse_epg_data():
     xml.append('</tv>')
     return "\n".join(xml)
 
+def validate_vbitrate(bitrate_str, default):
+    """Check vbitrate with regex (e.g. 1500k, 2M, 2.5m)."""
+    if not bitrate_str:
+        return default
+    # Allow numbers, optional a decimal point, followed by k/K/m/M/g/G
+    pattern = re.compile(r'^\d+(\.\d+)?[kKmMgG]$')
+    if pattern.match(bitrate_str.strip()):
+        return bitrate_str.strip()
+
+    log_msg("WARNING", f"'{bitrate_str}' is not a valid vbitrate. Using default: {default}")
+    return default
+
+def validate_abitrate(bitrate_str, default):
+    """Check abitrate with regex (e.g. 64K, 150k)."""
+    if not bitrate_str:
+        return default
+    # Allow numbers, optional a decimal point, followed by k/K
+    pattern = re.compile(r'^\d+(\.\d+)?[kK]$')
+    if pattern.match(bitrate_str.strip()):
+        return bitrate_str.strip()
+    log_msg("WARNING", f"'{bitrate_str}' is not a valid abitrate. Using default: {default}")
+    return default
+
+def validate_vsize(res_str, default):
+    """Validates and parses video size with strict validation against presets or enforces safe limits (DoS protection)."""
+    if not res_str:
+        return default
+    
+    res_str = res_str.lower().strip()
+    
+    # Check if the resolution is a known preset
+    if res_str in presets:
+        return res_str  # Return the preset key for FFmpeg usage
+    
+    # # Check given resolutions and enforce safe limits (DoS protection)
+    # if 'x' in res_str:
+    #     parts = res_str.split('x')
+    #     if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+    #         w = int(parts[0])
+    #         h = int(parts[1])
+    #         # Security borders: Min 128x128 Pixel, maximum 4K (3840x2160)
+    #         if 128 <= w <= 7680 and 128 <= h <= 4320:
+    #             return f"{w}:{h}"
+
+    log_msg("WARNING", f"'{res_str}' is not a valid vsize. Using default: {default}")
+    return default
+
+def validate_vcodec(codec_str, default):
+    """Validates and parses video codec with strict validation against presets."""
+    if not codec_str:
+        return default
+    
+    codec_str = codec_str.lower().strip()
+    
+    # Check if the codec is a known preset
+    if codec_str in vcodecs:
+        return codec_str  # Return the codec key for FFmpeg usage
+
+    log_msg("WARNING", f"'{codec_str}' is not a valid vcodec. Using default: {default}")
+    return default
+
+def validate_acodec(codec_str, default):
+    """Validates and parses audio codec with strict validation against presets."""
+    if not codec_str:
+        return default
+    
+    codec_str = codec_str.lower().strip()
+    
+    # Check if the codec is a known preset
+    if codec_str in acodecs:
+        return codec_str  # Return the codec key for FFmpeg usage
+
+    log_msg("WARNING", f"'{codec_str}' is not a valid acodec. Using default: {default}")
+    return default
+
 class VDRProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         
@@ -370,11 +525,12 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
                     # Split username and password
                     if ':' in decoded_credentials:
                         username, password = decoded_credentials.split(':', 1)
-                        if username == AUTH_USERNAME and password == AUTH_PASSWORD:
+                        if verify_user(username, password):
                             authorized = True
+                            log_msg("INFO", f"Successful Login for User: '{username}' from {client_ip}")
                 except Exception as e:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{thread_name}] Auth-Error: {e}")
-            
+                    log_msg("ERROR", f"Auth-Error: {e}")
+
             if not authorized:
                 # Send "401 Unauthorized" to force client to authenticate
                 self.send_response(401)
@@ -382,10 +538,10 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', 'text/plain; charset=utf-8')
                 self.end_headers()
                 self.wfile.write(b"401 Unauthorized - Credentials needed.")
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{thread_name}] Rejected Login from {client_ip}")
+                log_msg("INFO", f"Rejected Login from {client_ip}")
                 return
 
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Incoming request from {self.client_address[0]} for path: {self.path}")
+        log_msg("INFO", f"Incoming request from {self.client_address[0]} for path: {self.path}")
         if self.path == "/channels.m3u":
             try:
                 vdr_url = f"{STREAMDEV_PROTOCOL}://{VDR_IP}:{STREAMDEV_PORT}/channels.m3u"
@@ -414,18 +570,40 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
             parsed_url = urlparse(self.path)
             query_params = parse_qs(parsed_url.query)
             path = parsed_url.path    
-            # extract bitrate and video size from parameters, if provided
-            vbitrate = query_params.get('vbitrate', [DEFAULT_VBITRATE])[0]
-            abitrate = query_params.get('abitrate', [DEFAULT_ABITRATE])[0]
-            vsize = query_params.get('vsize', [DEFAULT_VSIZE])[0]
-            vcodec = query_params.get('vcodec', [DEFAULT_VCODEC])[0]
-            # Construct the target URL on the VDR streamdev server
-            # e.g., if client requests http://proxy:8080/TS/1, 
-            # it fetches http://192.168.1.50:3000/TS/1
+
+            # 1. Path-Traversal and character check
+            if ".." in path or "\n" in path or "\r" in path or not path.startswith('/'):
+                log_msg("WARNING", f"SECURITY WARNING: Bad path from {client_ip}: {path}")
+                self.send_error(400, "Bad Request: Bad path.")
+                return
+
+            # Validate vbitrate (Security via Regex)
+            raw_vbitrate = query_params.get('vbitrate', [DEFAULT_VBITRATE])[0]
+            vbitrate = validate_vbitrate(raw_vbitrate, DEFAULT_VBITRATE)
+
+            # Validate abitrate 
+            raw_abitrate = query_params.get('abitrate', [DEFAULT_ABITRATE])[0]
+            abitrate = validate_abitrate(raw_abitrate, DEFAULT_ABITRATE)
+
+            # Validate vsize (Security via Presets)
+            raw_vsize = query_params.get('vsize', [None])[0]
+            vsize = validate_vsize(raw_vsize, DEFAULT_VSIZE)
+
+            # Validate vcodec (Security via Presets)
+            raw_vcodec = query_params.get('vcodec', [DEFAULT_VCODEC])[0]
+            vcodec = validate_vcodec(raw_vcodec, DEFAULT_VCODEC)
+
+            # Validate acodec (Security via Presets)
+            raw_acodec = query_params.get('acodec', [DEFAULT_ACODEC])[0]
+            acodec = validate_acodec(raw_acodec, DEFAULT_ACODEC)
+
+            # Construct target URL on VDR streamdev server
             vdr_url = f"{STREAMDEV_PROTOCOL}://{VDR_IP}:{STREAMDEV_PORT}{path}"
             
-            if vbitrate != DEFAULT_VBITRATE or abitrate != DEFAULT_ABITRATE or vsize != DEFAULT_VSIZE:
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Transcoding using {vcodec}: vbitrate={vbitrate}, abitrate={abitrate}, vsize={vsize} for {self.client_address[0]}")
+            if query_params.__len__() > 0:
+                log_msg("INFO", f"Request parameters from {client_ip}: vbitrate={vbitrate}, abitrate={abitrate}, vsize={vsize}, vcodec={vcodec}")
+                log_msg("INFO", f"Transcoding using {vcodec}: vbitrate={vbitrate}, abitrate={abitrate}, vsize={vsize} for {self.client_address[0]}")
+
                 # Create basic FFmpeg command to read from VDR streamdev and output to stdout
                 cmd = [
                     'ffmpeg',
@@ -438,25 +616,24 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
                     '-map_metadata', '0:p:0' # Preserver Program-Metadata (Channel name / EPG)
                 ]
 
-                # IF SCALING
                 # Add FFmpeg scaling filter if a target resolution is specified
                 scale_filter = parse_size(vsize)
                 if scale_filter:
-                    # Use scaling filter (scale before encoding with Intel QSV)
                     cmd.extend(['-vf', f'scale={scale_filter}'])
 
-                # IF SCALING
-                # Add Intel QSV encoder and remaining parameters
+                # Add encoder and remaining parameters
                 cmd.extend([
                     '-c:v', vcodec,
                     '-b:v', vbitrate,
                     '-maxrate', vbitrate,
                     '-bufsize', parse_bitrate_multiplier(vbitrate),
-                    '-c:a', 'aac',
+                    '-c:a', acodec,
                     '-b:a', abitrate,
                     '-f', 'mpegts',
                     'pipe:1'
                 ])
+
+                log_msg("DEBUG", f"Transcoding cmd: {cmd}")
 
                 process = None
                 try:
@@ -483,25 +660,24 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except (ConnectionResetError, BrokenPipeError):
-                            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Client {self.client_address[0]} closed connection.")
+                            log_msg("INFO", f"Client {self.client_address[0]} closed connection.")
                             break
 
                 except Exception as e:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Transcoding error: {e}")
+                    log_msg("ERROR", f"Transcoding error: {e}")
                 
                 finally:
                     # Cleanup: terminate FFmpeg-Prozess if still running
                     if process and process.poll() is None:
-                        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Terminate FFmpeg-Process...")
+                        log_msg("INFO", f"Terminate FFmpeg-Process...")
                         process.terminate()
                         try:
                             process.wait(timeout=3)
                         except subprocess.TimeoutExpired:
                             process.kill()
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Terminate Stream-Session for {self.client_address[0]}.")
+                    log_msg("INFO", f"Terminate Stream-Session for {self.client_address[0]}.")
             else:
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Connecting upstream to VDR: {vdr_url}")
-                
+                log_msg("INFO", f"Connecting upstream to VDR: {vdr_url}")
 
                 req_headers = {}
                 # Forward relevant headers if needed (like User-Agent)
@@ -536,25 +712,25 @@ class VDRProxyHandler(BaseHTTPRequestHandler):
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                             except (ConnectionResetError, BrokenPipeError):
-                                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Client {self.client_address[0]} disconnected.")
+                                log_msg("INFO", f"Client {self.client_address[0]} disconnected.")
                                 break
 
                 except urllib.error.HTTPError as e:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] VDR Server returned HTTP Error: {e.code} {e.reason}")
+                    log_msg("ERROR", f"VDR Server returned HTTP Error: {e.code} {e.reason}")
                     try:
                         self.send_error(e.code, e.reason)
                     except Exception:
                         pass
                 except urllib.error.URLError as e:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Failed to connect to VDR server: {e.reason}")
+                    log_msg("ERROR", f"Failed to connect to VDR server: {e.reason}")
                     try:
                         self.send_error(502, f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Bad Gateway: Could not connect to VDR server ({e.reason})")
                     except Exception:
                         pass
                 except Exception as e:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Proxy error: {e}")
+                    log_msg("ERROR", f"Proxy error: {e}")
                 
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Finished stream session for {self.client_address[0]}")
+                log_msg("INFO", f"Finished stream session for {self.client_address[0]}")
 
         else:
             self.send_error(404)
@@ -582,21 +758,10 @@ def parse_size(res_str):
     
     res_str = res_str.lower().strip()
     
-    # Gängige Shortcuts mappen
-    presets = {
-        '1080p': '1920:1080',
-        '720p': '1280:720',
-        '480p': '854:480',
-        '576p': '720:576',
-        '360p': '640:360',
-        '240p': '426:240',
-        '144p': '256:144'
-    }
-    
     if res_str in presets:
         return presets[res_str]
     
-    # Manuelle Auflösungen im Format WxH (z.B. 1280x720) unterstützen
+    # Allow manual resolution specifications in the format WxH (e.g., 1280x720)
     if 'x' in res_str:
         parts = res_str.split('x')
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
@@ -604,34 +769,54 @@ def parse_size(res_str):
             
     return None
 
+def verify_user(username, password):
+    """Checks if the user exists and the password is correct."""
+    if not os.path.exists(USER_FILE):
+        return False
+    try:
+        with open(USER_FILE, 'r', encoding='utf-8') as f:
+            users = json.load(f)
+        
+        if username not in users:
+            return False
+            
+        user_data = users[username]
+        salt = bytes.fromhex(user_data['salt'])
+        stored_hash = user_data['hash']
+        
+        # Calculate Hash of the entered password with the stored salt
+        computed_hash = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100000).hex()
+        
+        return computed_hash == stored_hash
+    except Exception as e:
+        log_msg("ERROR", f"Auth error - could not read user file: {e}")
+        return False
+
 class ThreadingVDRServer(ThreadingMixIn, HTTPServer):
     """Enable threadened HTTP-Server to handle multiple connections in parallel."""
     daemon_threads = True
 
 def run():
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Configuration file: {args.config}")
-    if ENABLE_AUTH and (AUTH_USERNAME == "" or AUTH_PASSWORD == ""):
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Error: Authentication enabled, but username or password is not specified inside config!", file=sys.stderr)
-        print("\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Shutting down proxy server safely.")
-        sys.exit(1)
+    log_msg("INFO", f"Configuration file: {args.config}")
+    load_supported_codecs()
     server_address = (PROXY_LISTEN_IP, PROXY_PORT)
     httpd = ThreadingVDRServer(server_address, VDRProxyHandler)
     if PROXY_PROTOCOL == "https":
         if not SSL_CERT_FILE or not SSL_KEY_FILE:
-            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Error: HTTPS encryption enabled, but ssl_cert_file or ssl_key_file is not specified inside config!", file=sys.stderr)
+            log_msg("ERROR", f"HTTPS encryption enabled, but ssl_cert_file or ssl_key_file is not specified inside config!")
             sys.exit(1)
         if not os.path.exists(SSL_CERT_FILE) or not os.path.exists(SSL_KEY_FILE):
-            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Error: Certificate file ({SSL_CERT_FILE}) or Key file ({SSL_KEY_FILE}) not found!", file=sys.stderr)
+            log_msg("ERROR", f"Certificate file ({SSL_CERT_FILE}) or Key file ({SSL_KEY_FILE}) not found!")
             sys.exit(1)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile=SSL_CERT_FILE, keyfile=SSL_KEY_FILE)
-        print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Shutting down proxy server safely.")
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] VDR Proxy web server successfully started on {PROXY_PROTOCOL}://{PROXY_LISTEN_IP}:{PROXY_PORT}...")
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Enforcing authentication: {ENABLE_AUTH}")
+        log_msg("INFO", f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Shutting down proxy server safely.")
+    log_msg("INFO", f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] VDR Proxy web server successfully started on {PROXY_PROTOCOL}://{PROXY_LISTEN_IP}:{PROXY_PORT}...")
+    log_msg("INFO", f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Enforcing authentication: {ENABLE_AUTH}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Shutting down proxy server safely.")
+        log_msg("INFO", f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Shutting down proxy server safely.")
 
 if __name__ == '__main__':
     run()
